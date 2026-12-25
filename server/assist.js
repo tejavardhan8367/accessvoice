@@ -5,6 +5,13 @@ const BUCKET_MS = 60_000;
 const MAX_REQUESTS = 15;
 const buckets = new Map();
 
+const ALLOWED_ORIGINS = new Set([
+  'https://access-voice-navy.vercel.app',
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+]);
+
 const PROVIDER_CONFIG = {
   groq: {
     baseUrl: 'https://api.groq.com/openai/v1',
@@ -67,7 +74,7 @@ const reply = (res, status, value, extra = {}) => {
     'X-Content-Type-Options': 'nosniff',
     ...extra,
   });
-  res.end(JSON.stringify(value));
+  res.end(status === 204 ? undefined : JSON.stringify(value));
 };
 
 async function getBody(req) {
@@ -109,26 +116,39 @@ export async function handleAssist(req, res, {
   fetchImpl = globalThis.fetch,
   limit = true,
 } = {}) {
-  if (req.method !== 'POST') return reply(res, 405, { error: 'Use POST to submit a message.' }, { Allow: 'POST' });
+  const origin = req.headers.origin;
+  const corsHeaders = origin && ALLOWED_ORIGINS.has(origin)
+    ? {
+        'Access-Control-Allow-Origin': origin,
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type',
+      }
+    : {};
+
+  if (req.method === 'OPTIONS') return reply(res, 204, {}, corsHeaders);
+  if (req.method !== 'POST') return reply(res, 405, { error: 'Use POST to submit a message.' }, { Allow: 'POST', ...corsHeaders });
   const contentType = req.headers['content-type'] || '';
-  if (!contentType.toLowerCase().startsWith('application/json')) return reply(res, 415, { error: 'Send the message as JSON.' });
-  if (Number(req.headers['content-length']) > MAX_BODY_BYTES) return reply(res, 413, { error: 'Your request is too large.' });
-  if (req.headers['sec-fetch-site'] === 'cross-site') return reply(res, 403, { error: 'Use AccessVoice to send your message.' });
-  if (req.headers.origin) {
-    try {
-      if (new URL(req.headers.origin).host !== req.headers.host) return reply(res, 403, { error: 'Use AccessVoice to send your message.' });
-    } catch {
-      return reply(res, 403, { error: 'Invalid request origin.' });
+  if (!contentType.toLowerCase().startsWith('application/json')) return reply(res, 415, { error: 'Send the message as JSON.' }, corsHeaders);
+  if (Number(req.headers['content-length']) > MAX_BODY_BYTES) return reply(res, 413, { error: 'Your request is too large.' }, corsHeaders);
+  if (!origin || !ALLOWED_ORIGINS.has(origin)) {
+    if (req.headers['sec-fetch-site'] === 'cross-site') return reply(res, 403, { error: 'Use AccessVoice to send your message.' }, corsHeaders);
+    if (origin) {
+      try {
+        if (new URL(origin).host !== req.headers.host) return reply(res, 403, { error: 'Use AccessVoice to send your message.' });
+      } catch {
+        return reply(res, 403, { error: 'Invalid request origin.' });
+      }
     }
   }
+
   let body;
   try {
     body = await getBody(req);
   } catch (error) {
-    return reply(res, error.status || 400, { error: error.status === 413 ? error.message : 'Send valid JSON.' });
+    return reply(res, error.status || 400, { error: error.status === 413 ? error.message : 'Send valid JSON.' }, corsHeaders);
   }
   const parsed = validateInput(body);
-  if (parsed.error) return reply(res, 400, { error: parsed.error });
+  if (parsed.error) return reply(res, 400, { error: parsed.error }, corsHeaders);
 
   const cfg = PROVIDER_CONFIG[provider] || PROVIDER_CONFIG.openrouter;
   const resolvedBaseUrl = (baseUrl || process.env.OPENAI_BASE_URL || cfg.baseUrl).replace(/\/+$/, '');
@@ -143,14 +163,14 @@ export async function handleAssist(req, res, {
   const resolvedModel = (model || process.env.AI_MODEL || cfg.defaultModel).trim();
 
   if (!resolvedKey) {
-    return reply(res, 503, { error: 'AI is not configured yet. Set OPENROUTER_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY on the server.' });
+    return reply(res, 503, { error: 'AI is not configured yet. Set OPENROUTER_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY on the server.' }, corsHeaders);
   }
   if (!/^[a-zA-Z0-9._:/-]+$/.test(resolvedModel)) {
-    return reply(res, 503, { error: 'The configured AI model is invalid. Contact the site owner.' });
+    return reply(res, 503, { error: 'The configured AI model is invalid. Contact the site owner.' }, corsHeaders);
   }
 
   const client = String(req.headers['x-vercel-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
-  if (limit && rateLimited(client)) return reply(res, 429, { error: 'Too many requests. Please wait a minute and try again.' }, { 'Retry-After': '60' });
+  if (limit && rateLimited(client)) return reply(res, 429, { error: 'Too many requests. Please wait a minute and try again.' }, { 'Retry-After': '60', ...corsHeaders });
 
   try {
     const headers = {
@@ -183,22 +203,22 @@ export async function handleAssist(req, res, {
       signal: AbortSignal.timeout(27_000),
     });
 
-    if (upstream.status === 429) return reply(res, 429, { error: 'The AI provider is busy or rate-limited. Please try again later.' }, { 'Retry-After': '60' });
+    if (upstream.status === 429) return reply(res, 429, { error: 'The AI provider is busy or rate-limited. Please try again later.' }, { 'Retry-After': '60', ...corsHeaders });
     if ([400, 401, 403, 404].includes(upstream.status)) {
-      return reply(res, 502, { error: `AI rejected the request (${upstream.status}). Check your API key, provider, and model.` });
+      return reply(res, 502, { error: `AI rejected the request (${upstream.status}). Check your API key, provider, and model.` }, corsHeaders);
     }
-    if (!upstream.ok) return reply(res, 502, { error: 'The AI provider is temporarily unavailable. Please try again.' });
+    if (!upstream.ok) return reply(res, 502, { error: 'The AI provider is temporarily unavailable. Please try again.' }, corsHeaders);
 
     const data = await upstream.json();
     const choice = data.choices?.[0];
     const result = extractText(choice?.message?.content);
     if (choice?.finish_reason === 'length') {
-      return reply(res, 422, { error: 'The message was too long to finish. Try a shorter message.' });
+      return reply(res, 422, { error: 'The message was too long to finish. Try a shorter message.' }, corsHeaders);
     }
-    if (!result) return reply(res, 422, { error: 'No message was returned. Try different wording.' });
-    return reply(res, 200, { result });
+    if (!result) return reply(res, 422, { error: 'No message was returned. Try different wording.' }, corsHeaders);
+    return reply(res, 200, { result }, corsHeaders);
   } catch (error) {
     const timeout = ['TimeoutError', 'AbortError'].includes(error.name);
-    return reply(res, timeout ? 504 : 502, { error: timeout ? 'The AI request took too long. Please try again.' : 'Could not reach the AI provider. Check your connection and try again.' });
+    return reply(res, timeout ? 504 : 502, { error: timeout ? 'The AI request took too long. Please try again.' : 'Could not reach the AI provider. Check your connection and try again.' }, corsHeaders);
   }
 }
