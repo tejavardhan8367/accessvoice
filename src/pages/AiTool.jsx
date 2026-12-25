@@ -29,7 +29,7 @@ export default function AiTool({ kind, draft, update, speech, online }) {
     request.current = controller;
     const timer = setTimeout(() => controller.abort(), 30_000);
     try {
-      const response = await fetch('/api/assist', {
+      const response = await fetch('https://access-voice-navy.vercel.app/api/assist', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
         body: JSON.stringify(translation
           ? { action: 'translate', text: draft.text, source: draft.source, target: draft.target }
