@@ -1,0 +1,10 @@
+{
+  "appId": "com.tejavardhan.accessvoice",
+  "appName": "AccessVoice",
+  "webDir": "dist",
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  }
+}
